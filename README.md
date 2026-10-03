@@ -12,7 +12,7 @@
 ```
 git clone https://github.com/Michael-Sebero/Package-Dictionary
 
-cd /home/$USER/Package-Dictionary/tools
+cd /home/$USER/Package-Dictionary
 
 pd test
 ```
