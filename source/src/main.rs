@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, Write};
 use std::process::Stdio;
@@ -26,16 +26,37 @@ const DIM: &str = "\x1B[2m";
 // quick network call, so a single shared timeout is enough for all of them.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+// Listing installed packages only reads a local database. It gets a shorter
+// limit than the search so a stuck lookup costs us the "(installed)" markers
+// rather than the search results themselves.
+const INSTALLED_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 struct Package {
+    // What the package manager itself calls the package. Same as `name`
+    // except for Flatpak, where `name` is a friendlier display string.
+    id: String,
     name: String,
     version: String,
     description: String,
+    installed: bool,
 }
 
 impl Package {
     fn new(name: impl Into<String>, version: impl Into<String>, description: impl Into<String>) -> Self {
-        Self { name: name.into(), version: version.into(), description: description.into() }
+        let name = name.into();
+        Self {
+            id: name.clone(),
+            name,
+            version: version.into(),
+            description: description.into(),
+            installed: false,
+        }
+    }
+
+    fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
     }
 
     fn has_description(&self) -> bool {
@@ -174,6 +195,16 @@ async fn search_all_sources(term: &str) -> Vec<(Source, SearchOutcome)> {
 }
 
 async fn run_search(source: Source, term: &str) -> std::io::Result<Vec<Package>> {
+    let (packages, installed) = tokio::join!(
+        search_source(source, term),
+        installed_or_empty(source),
+    );
+    let mut packages = packages?;
+    mark_installed(&mut packages, &installed);
+    Ok(packages)
+}
+
+async fn search_source(source: Source, term: &str) -> std::io::Result<Vec<Package>> {
     match source {
         Source::Pacman => search_pacman(term).await,
         Source::Aur(helper) => search_aur(helper, term).await,
@@ -182,6 +213,65 @@ async fn run_search(source: Source, term: &str) -> std::io::Result<Vec<Package>>
         Source::YumDnf(bin) => search_yum_dnf(bin, term).await,
         Source::Flatpak => search_flatpak(term).await,
     }
+}
+
+fn mark_installed(packages: &mut [Package], installed: &HashSet<String>) {
+    for pkg in packages {
+        pkg.installed = installed.contains(&pkg.id);
+    }
+}
+
+// The markers are a nicety, so failing to get them only warns; it never
+// takes the search results down with it.
+async fn installed_or_empty(source: Source) -> HashSet<String> {
+    let problem = match tokio::time::timeout(INSTALLED_TIMEOUT, list_installed(source)).await {
+        Ok(Ok(ids)) => return ids,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "timed out".to_string(),
+    };
+    eprintln!(
+        "{}Warning:{} could not list installed {} packages: {}",
+        RED, RESET, source.display_name(), problem
+    );
+    HashSet::new()
+}
+
+// Asks each package manager for its installed list instead of reading the
+// markers in its search output: those are translated by locale in
+// pacman/paru/yay, and apt-cache and dnf/yum don't reliably have them.
+async fn list_installed(source: Source) -> std::io::Result<HashSet<String>> {
+    let (program, args): (&str, &[&str]) = match source {
+        // AUR packages live in the same local database as repo packages.
+        Source::Pacman | Source::Aur(_) => ("pacman", &["-Qq"]),
+        Source::Xbps => ("xbps-query", &["-l"]),
+        Source::Apt => ("dpkg-query", &["-W", "-f=${db:Status-Abbrev}\t${Package}\n"]),
+        Source::YumDnf(_) => ("rpm", &["-qa", "--qf", "%{NAME}\n"]),
+        Source::Flatpak => ("flatpak", &["list", "--columns=application"]),
+    };
+    let stdout = run_and_capture(program, args).await?;
+    Ok(match source {
+        Source::Xbps => parse_xbps_installed(&stdout),
+        Source::Apt => parse_dpkg_installed(&stdout),
+        _ => stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+    })
+}
+
+// xbps-query -l prints "ii zsh-5.9_6   A shell with lots of features".
+fn parse_xbps_installed(stdout: &str) -> HashSet<String> {
+    stdout.lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(|pkgver| split_pkgver(pkgver).0)
+        .collect()
+}
+
+// dpkg also remembers removed packages whose config files are still around
+// ("rc"), so only accept those whose second status letter, the current
+// state, is "i". The first is the desired state, e.g. "hi" for a held package.
+fn parse_dpkg_installed(stdout: &str) -> HashSet<String> {
+    stdout.lines().filter_map(|line| {
+        let (status, name) = line.split_once('\t')?;
+        (status.chars().nth(1) == Some('i')).then(|| name.trim().to_string())
+    }).collect()
 }
 
 fn handle_search_result(
@@ -379,11 +469,12 @@ fn parse_flatpak_output(stdout: &str) -> Vec<Package> {
             if p.len() < 4 { return None; }
             let (name, app_id, version, desc) = (p[0].trim(), p[1].trim(), p[2].trim(), p[3].trim());
             if name.is_empty() && app_id.is_empty() { return None; }
+            let id = if app_id.is_empty() { name } else { app_id };
             Some(Package::new(
                 if app_id.is_empty() { name.to_string() } else { format!("{} ({})", name, app_id) },
                 if version.is_empty() { "unknown".to_string() } else { version.to_string() },
                 if desc.is_empty() { "No description.".to_string() } else { desc.to_string() },
-            ))
+            ).with_id(id))
         })
         .collect()
 }
@@ -450,9 +541,10 @@ fn add_section(output: &mut String, name: &str, packages: &[Package], color: &st
         BOLD, color, name, RESET, "=".repeat(name.len() + 9)
     ));
     for pkg in packages {
+        let marker = if pkg.installed { format!(" {}(installed){}", GREEN, RESET) } else { String::new() };
         output.push_str(&format!(
-            "  {}{}{}{}\n  {}\n  {}Version:{} {}\n\n",
-            BOLD, color, pkg.name, RESET,
+            "  {}{}{}{}{}\n  {}\n  {}Version:{} {}\n\n",
+            BOLD, color, pkg.name, RESET, marker,
             pkg.description,
             BOLD, RESET, pkg.version,
         ));
@@ -636,6 +728,52 @@ mod tests {
         assert_eq!(split_pkgver("xtools-6.3_1"), ("xtools".to_string(), "6.3_1".to_string()));
         assert_eq!(split_pkgver("gtk-doc-1.33.2_1"), ("gtk-doc".to_string(), "1.33.2_1".to_string()));
         assert_eq!(split_pkgver("noversion"), ("noversion".to_string(), "unknown".to_string()));
+    }
+
+    fn set(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn xbps_installed_strips_versions() {
+        let out = concat!(
+            "ii zsh-5.9_6           A shell with lots of features\n",
+            "ii gtk-doc-1.33.2_1    Documentation generator for GTK\n",
+        );
+        assert_eq!(parse_xbps_installed(out), set(&["zsh", "gtk-doc"]));
+    }
+
+    #[test]
+    fn dpkg_installed_skips_removed_but_keeps_held() {
+        let out = "ii \tvim\nrc \tnano\nhi \tlinux-image\nun \temacs\n";
+        assert_eq!(parse_dpkg_installed(out), set(&["vim", "linux-image"]));
+    }
+
+    #[test]
+    fn only_exact_id_matches_are_marked_installed() {
+        let mut pkgs = vec![
+            Package::new("bash", "5.3", "Shell"),
+            Package::new("bash-completion", "2.19", "Completion"),
+        ];
+        mark_installed(&mut pkgs, &set(&["bash"]));
+
+        let mut output = String::new();
+        add_section(&mut output, "Pacman", &pkgs, BLUE);
+        let marked: Vec<&str> = output.lines().filter(|l| l.contains("(installed)")).collect();
+        assert_eq!(marked.len(), 1);
+        assert!(marked[0].contains("bash") && !marked[0].contains("bash-completion"));
+    }
+
+    #[test]
+    fn flatpak_matches_on_application_id() {
+        let out = concat!(
+            "Name\tApplication ID\tVersion\tDescription\n",
+            "Firefox\torg.mozilla.firefox\t140.0\tWeb browser\n",
+        );
+        let mut pkgs = parse_flatpak_output(out);
+        assert_eq!(pkgs[0].name, "Firefox (org.mozilla.firefox)");
+        mark_installed(&mut pkgs, &set(&["org.mozilla.firefox"]));
+        assert!(pkgs[0].installed);
     }
 
     // run_and_capture's whole job is telling a real error apart from a
